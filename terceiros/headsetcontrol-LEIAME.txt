@@ -1,4 +1,4 @@
-O BateriaTray vem com o HeadsetControl 4.4.0, usado para ler a bateria de fones de varias marcas.
+O BatteryLive vem com o HeadsetControl 4.4.0, usado para ler a bateria de fones de varias marcas.
 
 HeadsetControl e um programa separado, de Sapd e colaboradores, distribuido sem
 modificacoes sob a licenca GNU GPL versao 3 (texto em headsetcontrol-LICENSE.txt).

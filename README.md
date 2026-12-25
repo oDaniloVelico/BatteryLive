@@ -1,13 +1,13 @@
-# BateriaTray
+# BatteryLive
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="imagens/capa-escuro.png">
-  <img src="imagens/capa-claro.png" alt="Painel do BateriaTray aberto acima da barra de tarefas, com o mouse em 85% e o fone em 64%, carregando">
+  <img src="imagens/capa-claro.png" alt="Painel do BatteryLive aberto acima da barra de tarefas, com o mouse em 85% e o fone em 64%, carregando">
 </picture>
 
 Mostra a bateria do mouse, do fone e do teclado sem fio direto na barra de tarefas do Windows, sem precisar abrir o programa de cada marca.
 
-**[Baixar o instalador](https://github.com/oDaniloVelico/BateriaTray/releases/latest/download/BateriaTray-Setup.exe)** (2,8 MB, para Windows 10 e 11; testado só no 11)
+**[Baixar o instalador](https://github.com/oDaniloVelico/BatteryLive/releases/latest/download/BatteryLive-Setup.exe)** (2,8 MB, para Windows 10 e 11; testado só no 11)
 
 O instalador não pede administrador. Como ele não tem assinatura digital, o Windows pode mostrar um aviso na primeira vez: clique em **Mais informações** e depois em **Executar assim mesmo**.
 
@@ -34,7 +34,7 @@ O instalador não pede administrador. Como ele não tem assinatura digital, o Wi
 | Bluetooth | Aparelhos que já informam a bateria ao Windows | Ainda não |
 | Outros fones | Corsair, SteelSeries, Sony e os demais lidos pelo [HeadsetControl](https://github.com/Sapd/HeadsetControl) | Ainda não |
 
-As linhas com "Ainda não" seguem protocolos já publicados e passaram em testes com respostas simuladas. Se você tem um desses aparelhos, [conte se funcionou](https://github.com/oDaniloVelico/BateriaTray/issues). A opção **Diagnóstico**, na engrenagem do painel, grava um arquivo com o que cada aparelho respondeu, e ele ajuda bastante.
+As linhas com "Ainda não" seguem protocolos já publicados e passaram em testes com respostas simuladas. Se você tem um desses aparelhos, [conte se funcionou](https://github.com/oDaniloVelico/BatteryLive/issues). A opção **Diagnóstico**, na engrenagem do painel, grava um arquivo com o que cada aparelho respondeu, e ele ajuda bastante.
 
 ## Decisões
 
@@ -64,14 +64,14 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 | Arquivo | O que tem |
 | --- | --- |
-| `BateriaTray.cs` | Acesso USB, Logitech, HyperX Cloud III, widget e avisos |
+| `BatteryLive.cs` | Acesso USB, Logitech, HyperX Cloud III, widget e avisos |
 | `Aparelhos.cs` | As outras marcas |
 | `Painel.cs` | O painel, o menu e as cores dos temas |
-| `BateriaTray.iss` | O instalador |
+| `BatteryLive.iss` | O instalador |
 
 ## Licença
 
-O código do BateriaTray usa a [licença MIT](LICENSE).
+O código do BatteryLive usa a [licença MIT](LICENSE).
 
 O instalador inclui o [HeadsetControl](https://github.com/Sapd/HeadsetControl) 4.4.0, de Sapd e colaboradores. Ele é um programa separado, sem modificações, com [licença GPL v3](terceiros/headsetcontrol-LICENSE.txt).
 

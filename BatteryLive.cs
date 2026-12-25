@@ -1,4 +1,4 @@
-// BateriaTray - mostra a bateria de mouses, fones e teclados sem fio na barra de tarefas do Windows.
+// BatteryLive - mostra a bateria de mouses, fones e teclados sem fio na barra de tarefas do Windows.
 // Aqui ficam o acesso USB, o Logitech, o HyperX Cloud III e o widget; as outras marcas estao em Aparelhos.cs e o painel em Painel.cs.
 // Compila com o csc.exe que ja vem no Windows (C# 5 / .NET Framework 4). Gerar o instalador: build.ps1
 using System;
@@ -14,10 +14,10 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
-[assembly: AssemblyTitle("BateriaTray")]
-[assembly: AssemblyProduct("BateriaTray")]
+[assembly: AssemblyTitle("BatteryLive")]
+[assembly: AssemblyProduct("BatteryLive")]
 [assembly: AssemblyDescription("Bateria de mouses e fones na barra de tarefas")]
-[assembly: AssemblyVersion("1.3.1")]   // unica versao a mudar: o instalador le daqui
+[assembly: AssemblyVersion("1.4.0")]   // unica versao a mudar: o instalador le daqui
 
 // ====================== Acesso HID (P/Invoke) ======================
 static class Native
@@ -510,7 +510,7 @@ class HeadsetMonitor
 
     public static string SaveFile()
     {
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BateriaTray", "fone.txt");
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BatteryLive", "fone.txt");
     }
 
     public void Load()
@@ -678,7 +678,7 @@ static class Diag
             "Deixe o mouse e o fone ligados e mexa o mouse durante a leitura." + (!any ? "" :
             "\r\n\r\nDepois, por 45 segundos, com o fone HyperX conectado ao dongle: " +
             "desligue e ligue o fone, aperte o botao de microfone, mexa no volume e, se puder, plugue/desplugue o cabo de carga.\r\n\r\n" +
-            "Anote a % de bateria que o NGENUITY mostra agora."), "BateriaTray", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            "Anote a % de bateria que o NGENUITY mostra agora."), "BatteryLive", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
         t0 = Environment.TickCount;
         log.AppendLine();
@@ -690,10 +690,12 @@ static class Diag
         if (found.Count == 0) Add("RESULTADO nenhum aparelho");
         if (any) ListenAll(all);
 
-        string file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "BateriaTray-diag.txt");
+        string file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "BatteryLive-diag.txt");
         try { File.WriteAllText(file, log.ToString(), Encoding.UTF8); } catch { }
-        MessageBox.Show("Pronto! Arquivo salvo na Area de Trabalho:\r\nBateriaTray-diag.txt" + (any ? "\r\n\r\nEnvie o conteudo junto com a % que o NGENUITY mostrava." : ""),
-            "BateriaTray", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        MessageBox.Show("Pronto! Arquivo salvo na \u00c1rea de Trabalho:\r\nBatteryLive-diag.txt\r\n\r\n" +
+            "Ele lista os aparelhos ligados ao PC. Para ajudar a melhorar a leitura, envie em:\r\ngithub.com/oDaniloVelico/BatteryLive/issues" +
+            (any ? "\r\n\r\nInclua a % que o NGENUITY mostrava." : ""),
+            "BatteryLive", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     static bool IsHyper(HidInfo i)
@@ -792,7 +794,7 @@ class Widget : Form
     public Action Clicked;
     public Action HardwareChanged;
     public Action ShowAsked;      // o programa foi aberto de novo
-    static readonly int showMsg = RegisterWindowMessage("BateriaTray.Abrir");
+    static readonly int showMsg = RegisterWindowMessage("BatteryLive.Abrir");
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int RegisterWindowMessage(string name);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int pid);
@@ -801,13 +803,13 @@ class Widget : Form
     public static void AskToShow()
     {
         AllowSetForegroundWindow(-1);
-        PostMessage(FindWindow(null, "BateriaTrayWidget"), showMsg, IntPtr.Zero, IntPtr.Zero);
+        PostMessage(FindWindow(null, "BatteryLiveWidget"), showMsg, IntPtr.Zero, IntPtr.Zero);
     }
     System.Windows.Forms.Timer settle = new System.Windows.Forms.Timer();
 
     public Widget(ContextMenuStrip menu)
     {
-        Text = "BateriaTrayWidget"; // o instalador acha a janela por este nome para pedir que o programa feche
+        Text = "BatteryLiveWidget"; // o instalador acha a janela por este nome para pedir que o programa feche
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -1073,7 +1075,7 @@ class TrayApp : ApplicationContext
     {
         try
         {
-            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\BateriaTray"))
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\BatteryLive"))
             {
                 object v = k == null ? null : k.GetValue("Widget");
                 return !(v is int) || (int)v != 0;
@@ -1086,7 +1088,7 @@ class TrayApp : ApplicationContext
     {
         try
         {
-            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\BateriaTray"))
+            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\BatteryLive"))
                 k.SetValue("Widget", on ? 1 : 0);
         }
         catch { }
@@ -1440,7 +1442,7 @@ static class Program
         }
 
         bool created;
-        Mutex m = new Mutex(true, "Global\\BateriaTrayExe", out created);
+        Mutex m = new Mutex(true, "Global\\BatteryLiveExe", out created);
         if (!created) { Widget.AskToShow(); return; }
         Application.EnableVisualStyles();
         Application.Run(new TrayApp());

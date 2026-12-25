@@ -1,4 +1,4 @@
-// Leitura da bateria por marca. O HyperX Cloud III Wireless fica em BateriaTray.cs (HeadsetMonitor).
+// Leitura da bateria por marca. O HyperX Cloud III Wireless fica em BatteryLive.cs (HeadsetMonitor).
 // Cada driver so fala com VID/PID e interface conhecidos, e so envia pedidos de leitura.
 // Testado em aparelho de verdade: Logitech. Os outros seguem protocolos publicados e foram testados com respostas simuladas.
 using System;
@@ -560,7 +560,7 @@ static class Bluetooth
 }
 
 // ====================== Outros fones, pelo HeadsetControl ======================
-// Programa separado (GPL v3, https://github.com/Sapd/HeadsetControl), instalado ao lado do BateriaTray.exe.
+// Programa separado (GPL v3, https://github.com/Sapd/HeadsetControl), instalado ao lado do BatteryLive.exe.
 // Le fones Logitech, Corsair, SteelSeries, HyperX, Sony e outros.
 static class HeadsetControl
 {
