@@ -1,0 +1,8 @@
+O BateriaTray vem com o HeadsetControl 4.4.0, usado para ler a bateria de fones de varias marcas.
+
+HeadsetControl e um programa separado, de Sapd e colaboradores, distribuido sem
+modificacoes sob a licenca GNU GPL versao 3 (texto em headsetcontrol-LICENSE.txt).
+
+Codigo-fonte desta versao: https://github.com/Sapd/HeadsetControl/tree/4.4.0
+Arquivo original: https://github.com/Sapd/HeadsetControl/releases/download/4.4.0/headsetcontrol-windows-x86_64.exe
+SHA-256: 7655c4f43206a7e53891e86134d5f5b54009c00ec98fd6d6d7095ed218399c96

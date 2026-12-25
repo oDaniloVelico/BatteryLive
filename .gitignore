@@ -1,2 +1,3 @@
-# gerado pelo Instalar.bat
-BateriaTray.exe
+# gerados pelo build.ps1
+*.exe
+!terceiros/headsetcontrol.exe

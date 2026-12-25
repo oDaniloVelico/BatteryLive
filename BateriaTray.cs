@@ -1,16 +1,23 @@
-// BateriaTray - mostra a bateria do mouse Logitech (HID++ 2.0) na bandeja do Windows.
-// Compila com o csc.exe que ja vem no Windows (C# 5 / .NET Framework 4).
+// BateriaTray - mostra a bateria de mouses, fones e teclados sem fio na barra de tarefas do Windows.
+// Aqui ficam o acesso USB, o Logitech, o HyperX Cloud III e o widget; as outras marcas estao em Aparelhos.cs e o painel em Painel.cs.
+// Compila com o csc.exe que ja vem no Windows (C# 5 / .NET Framework 4). Gerar o instalador: build.ps1
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
+
+[assembly: AssemblyTitle("BateriaTray")]
+[assembly: AssemblyProduct("BateriaTray")]
+[assembly: AssemblyDescription("Bateria de mouses e fones na barra de tarefas")]
+[assembly: AssemblyVersion("1.3.1")]   // unica versao a mudar: o instalador le daqui
 
 // ====================== Acesso HID (P/Invoke) ======================
 static class Native
@@ -61,6 +68,11 @@ static class Native
     [DllImport("hid.dll", SetLastError = true)] public static extern bool HidD_FreePreparsedData(IntPtr p);
     [DllImport("hid.dll", SetLastError = true)] public static extern int HidP_GetCaps(IntPtr p, out HIDP_CAPS caps);
     [DllImport("hid.dll", SetLastError = true)] public static extern bool HidD_GetProductString(SafeFileHandle h, byte[] buf, uint len);
+
+    [DllImport("hid.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.U1)]
+    public static extern bool HidD_SetFeature(SafeFileHandle h, byte[] buf, uint len);
+    [DllImport("hid.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.U1)]
+    public static extern bool HidD_GetFeature(SafeFileHandle h, byte[] buf, uint len);
 
     [DllImport("setupapi.dll", SetLastError = true)]
     public static extern IntPtr SetupDiGetClassDevs(ref Guid g, string enumerator, IntPtr hwnd, uint flags);
@@ -171,20 +183,34 @@ static class HidEnum
     }
 }
 
+// O que os drivers usam de um aparelho USB (interface para os testes poderem simular um)
+interface IHid : IDisposable
+{
+    bool Write(byte[] data);
+    byte[] Read(int timeoutMs);          // null = nada chegou no prazo
+    bool SetFeature(byte[] data);
+    byte[] GetFeature(byte reportId);    // null = erro
+}
+
 // Handle HID com E/S assincrona e timeout
-class HidDev : IDisposable
+class HidDev : IHid
 {
     SafeFileHandle h;
     IntPtr ev, ov, inBuf, outBuf;
-    public int InLen, OutLen;
+    public int InLen, OutLen, FeatLen;
     int evOffset;
 
-    public static HidDev Open(HidInfo i)
+    public static HidDev Open(HidInfo i) { return Open(i, false); }
+
+    // features = vai usar so SetFeature/GetFeature. Funciona ate na interface que o Windows reserva para
+    // si (a do proprio mouse), que recusa leitura e escrita mas aceita um handle sem acesso.
+    public static HidDev Open(HidInfo i, bool features)
     {
-        SafeFileHandle h = Native.CreateFile(i.Path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+        SafeFileHandle h = Native.CreateFile(i.Path, 0xC0000000, 3, IntPtr.Zero, 3, features ? 0u : 0x40000000u, IntPtr.Zero);
+        if (h.IsInvalid && features) h = Native.CreateFile(i.Path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
         if (h.IsInvalid) return null;
         HidDev d = new HidDev();
-        d.h = h; d.InLen = Math.Max(i.InLen, 1); d.OutLen = Math.Max(i.OutLen, 1);
+        d.h = h; d.InLen = Math.Max(i.InLen, 1); d.OutLen = Math.Max(i.OutLen, 1); d.FeatLen = Math.Max(i.FeatLen, 1);
         d.ev = Native.CreateEvent(IntPtr.Zero, true, false, null);
         int ovSize = IntPtr.Size == 8 ? 32 : 20;
         d.evOffset = IntPtr.Size == 8 ? 24 : 16;
@@ -240,6 +266,20 @@ class HidDev : IDisposable
         return r;
     }
 
+    public bool SetFeature(byte[] data)
+    {
+        byte[] b = new byte[FeatLen];
+        Array.Copy(data, b, Math.Min(data.Length, b.Length));
+        return Native.HidD_SetFeature(h, b, (uint)b.Length);
+    }
+
+    public byte[] GetFeature(byte reportId)
+    {
+        byte[] b = new byte[FeatLen];
+        b[0] = reportId;
+        return Native.HidD_GetFeature(h, b, (uint)b.Length) ? b : null;
+    }
+
     public void Dispose()
     {
         if (h != null)
@@ -256,9 +296,9 @@ class HidDev : IDisposable
 // ====================== Logitech HID++ 2.0 ======================
 class Hidpp
 {
-    HidDev d;
+    IHid d;
     public bool LastTimedOut;
-    public Hidpp(HidDev dev) { d = dev; }
+    public Hidpp(IHid dev) { d = dev; }
 
     // Envia uma requisicao HID++ longa e espera a resposta. Retorna null em timeout/erro.
     public byte[] Request(byte dev, byte feat, int func, byte[] prm, int timeoutMs)
@@ -281,6 +321,30 @@ class Hidpp
             if (r[2] == 0xFF && r[3] == feat) return null;   // erro HID++ 2.0
             if (r[2] == 0x8F) return null;                   // erro HID++ 1.0
         }
+    }
+
+    // Posicoes do receptor com um aparelho acordado. Pergunta a todas de uma vez e espera uma vez so:
+    // as vazias nao respondem, e uma por uma cada uma gastaria o prazo inteiro.
+    // Parado, o mouse so escuta de vez em quando: se ninguem respondeu, pergunta mais uma vez.
+    public List<byte> Awake(int timeoutMs)
+    {
+        List<byte> res = new List<byte>();
+        for (int round = 0; round < 2 && res.Count == 0; round++)
+        {
+            foreach (byte dev in new byte[] { 1, 2, 3, 4, 5, 6, 0xFF })
+            {
+                byte[] ping = new byte[20];
+                ping[0] = 0x11; ping[1] = dev; ping[3] = 0x1A; ping[6] = 0x5A; // IRoot, funcao 1
+                if (!d.Write(ping)) return res;
+            }
+            Scanner.ReadUntil(d, timeoutMs, delegate(byte[] r)
+            {
+                if (r.Length >= 5 && (r[0] == 0x11 || r[0] == 0x10) && r[2] == 0 && r[3] == 0x1A && !res.Contains(r[1])) res.Add(r[1]);
+                return false; // segue ate o fim do prazo: pode haver mais de um
+            });
+        }
+        res.Sort();
+        return res;
     }
 
     // -2 = sem resposta, -1 = recurso nao existe, >0 = indice do recurso
@@ -390,24 +454,55 @@ class Hidpp
         }
         catch { return null; }
     }
+
+    // Tipo do aparelho, para escolher o desenho. Sem resposta = mouse.
+    public int ReadKind(byte dev)
+    {
+        int idx = FeatureIndex(dev, 0x0005); // DEVICE_NAME, funcao 2 = tipo
+        byte[] r = idx > 0 ? Request(dev, (byte)idx, 2, null, 500) : null;
+        if (r == null) return Kind.Mouse;
+        switch (r[4])
+        {
+            case 0: case 2: return Kind.Keyboard;            // teclado, teclado numerico
+            case 3: case 4: case 5: return Kind.Mouse;       // mouse, touchpad, trackball
+            case 8: return Kind.Headset;
+            default: return Kind.Other;
+        }
+    }
+}
+
+static class Kind
+{
+    public const int Mouse = 0, Headset = 1, Keyboard = 2, Other = 3; // tambem e a ordem no widget
 }
 
 class Reading
 {
     public string Key;
-    public int Pct;
+    public int Pct;          // 0 = o aparelho respondeu, mas sem dizer a % (ex.: carregando)
     public bool Charging;
+    public int Kind;
+    public DateTime When;    // hora da leitura
+
+    public Reading() { }
+    public Reading(string key, int pct, bool charging, int kind) { Key = key; Pct = pct; Charging = charging; Kind = kind; }
 }
 
 // ====================== HyperX Cloud III Wireless ======================
 // O dongle envia relatorios 0x66 pela interface vendor (UP FF13). Observado:
-//   66 0D <mV_hi> <mV_lo> <pct>   bateria (tambem 66 89 ...)
+//   66 0D <mV_hi> <mV_lo> <pct>   bateria (aviso espontaneo)
 //   66 0F <0|1>                   fone desconectado / conectado
+// Consultas (a resposta repete o comando; com o fone desligado vem zerada):
+//   66 89 -> 66 89 <mV_hi> <mV_lo> <pct>    bateria
+//   66 8A -> 66 8A <0|1|2>                  sem carga / carregando / completo (66 0C = aviso espontaneo)
 class HeadsetMonitor
 {
     public int Pct = -1;
     public bool Connected;
+    public bool Charging;
     public volatile bool Present;
+    public DateTime LastRead; // ultima % recebida do fone
+    int zeros; // respostas de bateria zeradas em seguida
     public Action Changed;
     public AutoResetEvent Reopen = new AutoResetEvent(false);
     volatile bool stop;
@@ -432,6 +527,12 @@ class HeadsetMonitor
 
     public void Stop() { stop = true; Reopen.Set(); }
 
+    // So o Cloud III Wireless: outros HyperX (ex.: Cloud Alpha 2, 08BE) tem a mesma interface com outros comandos.
+    static bool IsCloud3(HidInfo i)
+    {
+        return i.Vid == 0x03F0 && (i.Pid == 0x05B7 || i.Pid == 0x0C9D) && i.UsagePage == 0xFF13 && i.InLen >= 5;
+    }
+
     void Loop()
     {
         while (!stop)
@@ -441,10 +542,10 @@ class HeadsetMonitor
             {
                 HidInfo info = null;
                 foreach (HidInfo i in HidEnum.List())
-                    if (i.Vid == 0x03F0 && i.UsagePage == 0xFF13 && i.InLen >= 5) { info = i; break; }
-                if (info == null) { Reopen.WaitOne(30000); continue; }
+                    if (IsCloud3(i)) { info = i; break; }
+                if (info == null) { Lost(); Reopen.WaitOne(30000); continue; }
                 d = HidDev.Open(info);
-                if (d == null) { Reopen.WaitOne(30000); continue; }
+                if (d == null) { Lost(); Reopen.WaitOne(30000); continue; }
                 Present = true;
                 if (Changed != null) Changed();
                 int until = Environment.TickCount + 5 * 60 * 1000;
@@ -455,23 +556,36 @@ class HeadsetMonitor
                     if (Reopen.WaitOne(0)) break;
                     if (Environment.TickCount - lastQ >= 30000)
                     {
-                        // pede a bateria (comando 0x09; a resposta chega como 0x89)
-                        d.Write(new byte[] { 0x66, 0x09 });
+                        d.Write(new byte[] { 0x66, 0x89 });
+                        d.Write(new byte[] { 0x66, 0x8A });
                         lastQ = Environment.TickCount;
                     }
                     int t0 = Environment.TickCount;
-                    byte[] r = d.Read(10000);
-                    if (r != null) { fails = 0; Parse(r); }
+                    byte[] r = d.Read(1000);
+                    if (r != null)
+                    {
+                        bool was = Connected;
+                        fails = 0; Parse(r);
+                        if (Connected && !was) lastQ = Environment.TickCount - 30000; // acabou de ligar: pergunta ja
+                    }
                     else if (Environment.TickCount - t0 < 500)
                     {
                         Thread.Sleep(1000);
-                        if (++fails > 5) break;
+                        if (++fails > 5) { Lost(); break; }
                     }
                 }
             }
             catch { Thread.Sleep(5000); }
-            finally { if (d != null) d.Dispose(); Present = false; }
+            finally { if (d != null) d.Dispose(); }
         }
+    }
+
+    // Dongle removido ou sem resposta: o fone nao pode continuar aparecendo como conectado.
+    void Lost()
+    {
+        if (!Present && !Connected) return;
+        Present = false; Connected = false; Charging = false;
+        if (Changed != null) Changed();
     }
 
     void Parse(byte[] r)
@@ -482,11 +596,25 @@ class HeadsetMonitor
         {
             bool c = r[2] != 0;
             if (c != Connected) { Connected = c; changed = true; }
+            if (!c) Charging = false;
+            zeros = 0;
+        }
+        else if (r[1] == 0x0C || r[1] == 0x8A)
+        {
+            bool c = r[2] == 1;
+            if (c != Charging) { Charging = c; changed = true; }
         }
         else if (r[1] == 0x0D || r[1] == 0x89)
         {
             int p = r[4];
-            if (p > 0 && p <= 100 && r[1] == 0x89 && !Connected) { Connected = true; changed = true; }
+            if (r[1] == 0x89)
+            {
+                // zerada = desligado; so vale na segunda seguida, para uma resposta ruim nao piscar o widget
+                zeros = r[2] == 0 && r[3] == 0 && p == 0 ? zeros + 1 : 0;
+                if (zeros == 0 && !Connected) { Connected = true; changed = true; }
+                if (zeros >= 2 && Connected) { Connected = false; Charging = false; changed = true; }
+            }
+            if (p > 0 && p <= 100) LastRead = DateTime.Now;
             if (p > 0 && p <= 100 && p != Pct)
             {
                 Pct = p; changed = true;
@@ -502,43 +630,29 @@ class HeadsetMonitor
     }
 }
 
-static class Scanner
+// Decide quais dispositivos ainda tem sinal e quando ler de novo.
+// Uma falha isolada nao derruba o dispositivo: tenta outra vez em 5 s antes de marcar "sem sinal".
+class SignalTracker
 {
-    public static List<Reading> ScanLogitech()
+    Dictionary<string, int> misses = new Dictionary<string, int>();
+    public int NextWaitMs;
+
+    public List<string> Update(List<Reading> rs)
     {
-        List<Reading> res = new List<Reading>();
-        Dictionary<string, bool> seen = new Dictionary<string, bool>();
-        foreach (HidInfo i in HidEnum.List())
+        foreach (string key in new List<string>(misses.Keys)) misses[key]++;
+        foreach (Reading r in rs) misses[r.Key] = 0;
+        List<string> ok = new List<string>();
+        NextWaitMs = misses.Count == 0 ? 30000 : 5 * 60 * 1000;
+        foreach (KeyValuePair<string, int> kv in misses)
         {
-            if (i.Vid != 0x046D || i.UsagePage < 0xFF00 || i.OutLen != 20 || i.InLen != 20) continue;
-            HidDev dev = null;
-            try
-            {
-                dev = HidDev.Open(i);
-                if (dev == null) continue;
-                Hidpp hp = new Hidpp(dev);
-                byte[] indexes = new byte[] { 1, 2, 3, 4, 5, 6, 0xFF };
-                foreach (byte di in indexes)
-                {
-                    int pct; bool chg;
-                    if (!hp.ReadBattery(di, out pct, out chg)) continue;
-                    string name = hp.ReadName(di);
-                    if (name == null) name = "Logitech " + di;
-                    if (seen.ContainsKey(name)) continue;
-                    seen[name] = true;
-                    Reading r = new Reading();
-                    r.Key = name; r.Pct = pct; r.Charging = chg;
-                    res.Add(r);
-                }
-            }
-            catch { }
-            finally { if (dev != null) dev.Dispose(); }
+            if (kv.Value < 2) ok.Add(kv.Key);
+            if (kv.Value > 0) NextWaitMs = Math.Min(NextWaitMs, kv.Value == 1 ? 5000 : 30000);
         }
-        return res;
+        return ok;
     }
 }
 
-// ====================== Diagnostico (fone HyperX) ======================
+// ====================== Diagnostico ======================
 static class Diag
 {
     static StringBuilder log;
@@ -559,10 +673,37 @@ static class Diag
             log.AppendLine(string.Format("VID {0:X4} PID {1:X4} UP {2:X4} U {3:X4} in {4} out {5} feat {6} '{7}'",
                 i.Vid, i.Pid, i.UsagePage, i.Usage, i.InLen, i.OutLen, i.FeatLen, i.Product));
 
-        MessageBox.Show("Diagnostico do fone (45 segundos).\r\n\r\nClique OK e, com o fone conectado ao dongle: " +
+        bool any = all.Exists(IsHyper);
+        MessageBox.Show("Vou gravar num arquivo os aparelhos encontrados e o que cada um respondeu sobre a bateria (alguns segundos).\r\n\r\n" +
+            "Deixe o mouse e o fone ligados e mexa o mouse durante a leitura." + (!any ? "" :
+            "\r\n\r\nDepois, por 45 segundos, com o fone HyperX conectado ao dongle: " +
             "desligue e ligue o fone, aperte o botao de microfone, mexa no volume e, se puder, plugue/desplugue o cabo de carga.\r\n\r\n" +
-            "Anote a % de bateria que o NGENUITY mostra agora.", "BateriaTray", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            "Anote a % de bateria que o NGENUITY mostra agora."), "BateriaTray", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
+        t0 = Environment.TickCount;
+        log.AppendLine();
+        log.AppendLine("== Leitura da bateria ==");
+        Scanner.Trace = Add;
+        List<Reading> found = Scanner.Scan();
+        Scanner.Trace = null;
+        foreach (Reading r in found) Add("RESULTADO " + r.Key + ": " + r.Pct + "%" + (r.Charging ? " carregando" : "") + " tipo " + r.Kind);
+        if (found.Count == 0) Add("RESULTADO nenhum aparelho");
+        if (any) ListenAll(all);
+
+        string file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "BateriaTray-diag.txt");
+        try { File.WriteAllText(file, log.ToString(), Encoding.UTF8); } catch { }
+        MessageBox.Show("Pronto! Arquivo salvo na Area de Trabalho:\r\nBateriaTray-diag.txt" + (any ? "\r\n\r\nEnvie o conteudo junto com a % que o NGENUITY mostrava." : ""),
+            "BateriaTray", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
+    static bool IsHyper(HidInfo i)
+    {
+        return i.Vid == 0x03F0 || i.Vid == 0x0951 ||
+            (i.Product != null && (i.Product.IndexOf("HyperX", StringComparison.OrdinalIgnoreCase) >= 0 || i.Product.IndexOf("Cloud", StringComparison.OrdinalIgnoreCase) >= 0));
+    }
+
+    static void ListenAll(List<HidInfo> all)
+    {
         t0 = Environment.TickCount;
         log.AppendLine();
         log.AppendLine("== Relatorios recebidos (HyperX/HP/Kingston) ==");
@@ -570,9 +711,7 @@ static class Diag
         List<Thread> ths = new List<Thread>();
         foreach (HidInfo i in all)
         {
-            bool hyper = i.Vid == 0x03F0 || i.Vid == 0x0951 ||
-                (i.Product != null && (i.Product.IndexOf("HyperX", StringComparison.OrdinalIgnoreCase) >= 0 || i.Product.IndexOf("Cloud", StringComparison.OrdinalIgnoreCase) >= 0));
-            if (!hyper || i.InLen <= 1) continue;
+            if (!IsHyper(i) || i.InLen <= 1) continue;
             HidInfo cur = i;
             Thread t = new Thread(delegate() { Listen(cur, deadline); });
             t.IsBackground = true;
@@ -580,11 +719,6 @@ static class Diag
             ths.Add(t);
         }
         foreach (Thread t in ths) t.Join();
-
-        string file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "BateriaTray-diag.txt");
-        try { File.WriteAllText(file, log.ToString(), Encoding.UTF8); } catch { }
-        MessageBox.Show("Pronto! Arquivo salvo na Area de Trabalho:\r\nBateriaTray-diag.txt\r\n\r\nEnvie o conteudo junto com a % que o NGENUITY mostrava.",
-            "BateriaTray", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     static void Listen(HidInfo i, int deadline)
@@ -610,10 +744,12 @@ static class Diag
 // ====================== Aplicativo de bandeja ======================
 class WidgetItem
 {
-    public int Kind;      // 0 mouse, 1 fone
+    public int Kind;      // constantes de Kind
     public int Pct;
     public bool Active;
     public bool Low;
+    public bool Charging;
+    public string Name, Status; // so no painel
 }
 
 // Chip pequeno ancorado a esquerda da area de notificacao: [icone] 69%  [icone] 39%
@@ -636,6 +772,11 @@ class Widget : Form
     [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO mi);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
     [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+    delegate bool EnumProc(IntPtr h, IntPtr lp);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lp);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int val, int size);
 
     bool wanted;
 
@@ -649,9 +790,24 @@ class Widget : Form
     Font font;
     System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     public Action Clicked;
+    public Action HardwareChanged;
+    public Action ShowAsked;      // o programa foi aberto de novo
+    static readonly int showMsg = RegisterWindowMessage("BateriaTray.Abrir");
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int RegisterWindowMessage(string name);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int pid);
+
+    // Chamado pela segunda copia do programa: pede para a que ja esta rodando abrir o painel
+    public static void AskToShow()
+    {
+        AllowSetForegroundWindow(-1);
+        PostMessage(FindWindow(null, "BateriaTrayWidget"), showMsg, IntPtr.Zero, IntPtr.Zero);
+    }
+    System.Windows.Forms.Timer settle = new System.Windows.Forms.Timer();
 
     public Widget(ContextMenuStrip menu)
     {
+        Text = "BateriaTrayWidget"; // o instalador acha a janela por este nome para pedir que o programa feche
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -679,6 +835,22 @@ class Widget : Form
         {
             if (e.Button == MouseButtons.Left && Clicked != null) Clicked();
         };
+        settle.Interval = 1500;
+        settle.Tick += delegate { settle.Stop(); if (HardwareChanged != null) HardwareChanged(); };
+        IntPtr unused = Handle; // a janela precisa existir para receber os avisos, mesmo com o widget desligado
+    }
+
+    // Dispositivo conectado/removido ou PC voltando da suspensao: le tudo de novo.
+    // O Windows manda varios avisos seguidos, entao espera eles pararem.
+    protected override void WndProc(ref Message m)
+    {
+        if ((m.Msg == 0x0219 && m.WParam == new IntPtr(7)) ||    // WM_DEVICECHANGE, DBT_DEVNODES_CHANGED
+            (m.Msg == 0x0218 && m.WParam == new IntPtr(0x12)))   // WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC
+        {
+            settle.Stop(); settle.Start();
+        }
+        if (m.Msg == showMsg && showMsg != 0 && ShowAsked != null) ShowAsked();
+        base.WndProc(ref m);
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -693,9 +865,9 @@ class Widget : Form
         }
     }
 
-    static string TextOf(WidgetItem it) { return it.Pct > 0 ? it.Pct + "%" : "--"; }
+    public static string TextOf(WidgetItem it) { return it.Pct > 0 ? it.Pct + "%" : "--"; }
 
-    static System.Drawing.Drawing2D.GraphicsPath RoundRect(float x, float y, float w, float h, float r)
+    public static System.Drawing.Drawing2D.GraphicsPath RoundRect(float x, float y, float w, float h, float r)
     {
         System.Drawing.Drawing2D.GraphicsPath p = new System.Drawing.Drawing2D.GraphicsPath();
         float d = r * 2;
@@ -715,7 +887,7 @@ class Widget : Form
         {
             for (int i = 0; i < items.Count; i++)
             {
-                w += 18 * k + 5 * k + g.MeasureString(TextOf(items[i]), font, 1000, StringFormat.GenericTypographic).Width;
+                w += 18 * k + 5 * k + g.MeasureString(TextOf(items[i]), font, 1000, StringFormat.GenericTypographic).Width + BoltWidth(items[i]);
                 if (i < items.Count - 1) w += 14 * k;
             }
         }
@@ -735,22 +907,38 @@ class Widget : Form
     }
 
     // Jogo / video / app em tela cheia no monitor da barra de tarefas: o widget se esconde.
-    bool FullscreenOn(IntPtr tray)
+    static bool FullscreenOn(IntPtr tray)
     {
+        IntPtr mon = MonitorFromWindow(tray, 2);
+        if (Covers(GetForegroundWindow(), mon)) return true;
+        // O Windows avisa que ha algo em tela cheia, mas nao em qual monitor: procura a janela.
         int st;
-        if (SHQueryUserNotificationState(out st) == 0 && (st == 2 || st == 3 || st == 4)) return true;
-        IntPtr fg = GetForegroundWindow();
-        if (fg == IntPtr.Zero || fg == tray) return false;
+        if (SHQueryUserNotificationState(out st) != 0 || (st != 2 && st != 3 && st != 4)) return false;
+        bool found = false;
+        EnumWindows(delegate(IntPtr h, IntPtr lp)
+        {
+            if (!IsWindowVisible(h)) return true;
+            // sobreposicoes invisiveis (TRANSPARENT | TOOLWINDOW | NOACTIVATE) ocupam a tela sem ser tela cheia
+            if ((GetWindowLong(h, -20) & (0x20 | 0x80 | 0x08000000)) != 0) return true;
+            int cloaked;
+            if (DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+            found = Covers(h, mon);
+            return !found;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    static bool Covers(IntPtr h, IntPtr mon)
+    {
+        if (h == IntPtr.Zero || MonitorFromWindow(h, 2) != mon) return false;
         StringBuilder sb = new StringBuilder(64);
-        GetClassName(fg, sb, 64);
+        GetClassName(h, sb, 64);
         string cls = sb.ToString();
         if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return false;
-        IntPtr mon = MonitorFromWindow(fg, 2);
-        if (mon != MonitorFromWindow(tray, 2)) return false;
         MONITORINFO mi = new MONITORINFO();
         mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
         RECT wr;
-        if (!GetMonitorInfo(mon, ref mi) || !GetWindowRect(fg, out wr)) return false;
+        if (!GetMonitorInfo(mon, ref mi) || !GetWindowRect(h, out wr)) return false;
         return wr.Left <= mi.rcMonitor.Left && wr.Top <= mi.rcMonitor.Top &&
                wr.Right >= mi.rcMonitor.Right && wr.Bottom >= mi.rcMonitor.Bottom;
     }
@@ -777,40 +965,63 @@ class Widget : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
-        bool light = TrayApp.LightTaskbar();
-        Color bg = light ? Color.FromArgb(238, 238, 238) : Color.FromArgb(44, 44, 44);
-        Color blue = light ? Color.FromArgb(0, 103, 192) : Color.FromArgb(96, 165, 250);
-        Color gray = light ? Color.FromArgb(125, 125, 125) : Color.FromArgb(120, 120, 120);
-        Color red = Color.FromArgb(232, 72, 72);
-        g.Clear(bg);
+        Theme th = Theme.Now();
+        g.Clear(th.Back);
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
         float x = 10 * k;
         float cy = Height / 2f;
         foreach (WidgetItem it in items)
         {
-            Color col = !it.Active ? gray : it.Low ? red : blue;
-            DrawGlyph(g, it.Kind, col, x, cy - 9 * k);
+            Color col = !it.Active ? th.Gray : it.Low ? th.Red : th.Blue;
+            DrawGlyph(g, it.Kind, col, x, cy - 9 * k, k);
             string t = TextOf(it);
             SizeF sz = g.MeasureString(t, font, 1000, StringFormat.GenericTypographic);
             using (SolidBrush b = new SolidBrush(col))
                 g.DrawString(t, font, b, x + 23 * k, cy - sz.Height / 2f, StringFormat.GenericTypographic);
-            x += 23 * k + sz.Width + 14 * k;
+            if (it.Charging) DrawBolt(g, col, x + 23 * k + sz.Width + 4 * k, cy - 6 * k, k);
+            x += 23 * k + sz.Width + BoltWidth(it) + 14 * k;
         }
     }
 
-    void DrawGlyph(Graphics g, int kind, Color col, float x, float y)
+    float BoltWidth(WidgetItem it) { return it.Charging ? 11 * k : 0; }
+
+    // raio de "carregando", 7 x 12
+    public static void DrawBolt(Graphics g, Color col, float x, float y, float k)
+    {
+        PointF[] pts = {
+            new PointF(x + 4.5f * k, y), new PointF(x, y + 7 * k), new PointF(x + 3 * k, y + 7 * k),
+            new PointF(x + 2.5f * k, y + 12 * k), new PointF(x + 7 * k, y + 5 * k), new PointF(x + 4 * k, y + 5 * k)
+        };
+        using (SolidBrush b = new SolidBrush(col)) g.FillPolygon(b, pts);
+    }
+
+    public static void DrawGlyph(Graphics g, int kind, Color col, float x, float y, float k)
     {
         using (Pen p = new Pen(col, 1.7f * k))
         using (SolidBrush b = new SolidBrush(col))
         {
             p.StartCap = System.Drawing.Drawing2D.LineCap.Round;
             p.EndCap = System.Drawing.Drawing2D.LineCap.Round;
-            if (kind == 0)
+            if (kind == Kind.Mouse)
             {
                 using (System.Drawing.Drawing2D.GraphicsPath gp = RoundRect(x + 4 * k, y + 1 * k, 10 * k, 16 * k, 5 * k))
                     g.DrawPath(p, gp);
                 g.DrawLine(p, x + 9 * k, y + 1.5f * k, x + 9 * k, y + 7 * k);
+            }
+            else if (kind == Kind.Keyboard)
+            {
+                using (System.Drawing.Drawing2D.GraphicsPath gp = RoundRect(x + 1 * k, y + 4 * k, 16 * k, 10 * k, 2 * k))
+                    g.DrawPath(p, gp);
+                for (int c = 0; c < 4; c++) g.FillRectangle(b, x + (3.6f + 3 * c) * k, y + 6.6f * k, 1.8f * k, 1.8f * k);
+                g.DrawLine(p, x + 6 * k, y + 11 * k, x + 12 * k, y + 11 * k);
+            }
+            else if (kind == Kind.Other)
+            {
+                using (System.Drawing.Drawing2D.GraphicsPath gp = RoundRect(x + 1 * k, y + 4.5f * k, 14 * k, 9 * k, 2 * k))
+                    g.DrawPath(p, gp);
+                g.FillRectangle(b, x + 16 * k, y + 7.5f * k, 1.6f * k, 3 * k);
+                g.FillRectangle(b, x + 3.5f * k, y + 7 * k, 6 * k, 4 * k);
             }
             else
             {
@@ -828,7 +1039,7 @@ class Widget : Form
         if (disposing)
         {
             if (hook != IntPtr.Zero) UnhookWinEvent(hook);
-            fast.Stop(); fast.Dispose(); timer.Stop(); timer.Dispose(); font.Dispose();
+            fast.Stop(); fast.Dispose(); settle.Dispose(); timer.Stop(); timer.Dispose(); font.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -847,8 +1058,16 @@ class TrayApp : ApplicationContext
     const string HS = "HyperX Cloud III";
     HeadsetMonitor headset = new HeadsetMonitor();
     List<string> present = new List<string>();
+    List<string> shown = new List<string>();   // icones usados no ultimo desenho
+    List<string> warned = new List<string>();  // ja avisados de bateria fraca
+    const int LOW = 15;
     Widget widget;
     bool widgetMode = true;
+    Flyout panel;               // null = fechado
+    int panelClosed;
+    bool busy;                  // lendo os aparelhos
+    DateTime scanned;           // fim da ultima leitura
+    List<WidgetItem> view = new List<WidgetItem>(); // o que esta na tela
 
     static bool ReadWidgetSetting()
     {
@@ -878,9 +1097,17 @@ class TrayApp : ApplicationContext
         IntPtr unused = ui.Handle;
         widgetMode = ReadWidgetSetting();
         widget = new Widget(menu);
-        widget.Clicked = delegate { refresh.Set(); headset.Reopen.Set(); };
-        menu.Items.Add("Atualizar agora", null, delegate { refresh.Set(); headset.Reopen.Set(); });
-        ToolStripMenuItem miWidget = new ToolStripMenuItem("Widget na barra de tarefas");
+        widget.Clicked = delegate { TogglePanel(widget.Bounds); };
+        widget.ShowAsked = delegate
+        {
+            Rectangle a = Screen.PrimaryScreen.WorkingArea;
+            if (panel == null) TogglePanel(widget.Visible ? widget.Bounds : new Rectangle(a.Right, a.Bottom, 0, 0));
+        };
+        widget.HardwareChanged = RefreshAll;
+        widget.FormClosed += delegate { Quit(); };
+        MenuLook.Attach(menu);
+        menu.Items.Add(MenuLook.Item("Atualizar agora", delegate { RefreshAll(); }));
+        ToolStripMenuItem miWidget = MenuLook.Item("Widget na barra de tarefas", null);
         miWidget.Checked = widgetMode;
         miWidget.Click += delegate
         {
@@ -890,13 +1117,13 @@ class TrayApp : ApplicationContext
             Render();
         };
         menu.Items.Add(miWidget);
-        menu.Items.Add("Diagnostico do fone (45 s)", null, delegate
+        menu.Items.Add(MenuLook.Item("Diagn\u00f3stico", delegate
         {
             Thread t = new Thread(delegate() { Diag.Run(); });
             t.SetApartmentState(ApartmentState.STA);
             t.Start();
-        });
-        menu.Items.Add("Sair", null, delegate { Quit(); });
+        }));
+        menu.Items.Add(MenuLook.Item("Sair", delegate { widget.Close(); }));
 
         worker = new Thread(Work);
         worker.IsBackground = true;
@@ -911,31 +1138,86 @@ class TrayApp : ApplicationContext
     void Quit()
     {
         quit = true;
+        if (panel != null) panel.Close();
         headset.Stop();
         refresh.Set();
         foreach (NotifyIcon n in icons.Values) { n.Visible = false; n.Dispose(); }
         icons.Clear();
-        widget.Close();
         ExitThread();
     }
 
     void Work()
     {
+        SignalTracker tracker = new SignalTracker();
         while (!quit)
         {
+            ui.BeginInvoke(new Action(delegate { busy = true; UpdatePanel(); }));
             List<Reading> rs;
-            try { rs = Scanner.ScanLogitech(); } catch { rs = new List<Reading>(); }
+            try { rs = Scanner.Scan(); } catch { rs = new List<Reading>(); }
             if (quit) return;
-            ui.BeginInvoke(new Action(delegate { Apply(rs); }));
-            refresh.WaitOne(5 * 60 * 1000);
+            List<string> ok = tracker.Update(rs);
+            ui.BeginInvoke(new Action(delegate { Apply(rs, ok); }));
+            refresh.WaitOne(tracker.NextWaitMs);
         }
     }
 
-    void Apply(List<Reading> rs)
+    void RefreshAll()
+    {
+        busy = true;
+        UpdatePanel();
+        refresh.Set(); headset.Reopen.Set();
+    }
+
+    // Abre o painel junto do widget (ou do icone clicado); clicar de novo fecha.
+    void TogglePanel(Rectangle anchor)
+    {
+        if (panel != null) { panel.Close(); return; }
+        if (panelClosed != 0 && Environment.TickCount - panelClosed < 300) return; // este clique foi o que fechou o painel
+        panel = new Flyout(Theme.Now(), menu, anchor);
+        panel.RefreshClicked = RefreshAll;
+        panel.FormClosed += delegate
+        {
+            panel = null; panelClosed = Environment.TickCount;
+            ui.BeginInvoke(new Action(delegate { GC.Collect(); })); // devolve a memoria do painel ja, em vez de esperar o app precisar
+        };
+        RefreshAll();
+        panel.Show();
+        panel.Activate();
+    }
+
+    void UpdatePanel()
+    {
+        if (panel != null) panel.SetData(view, "Atualizado " + Ago(scanned), busy);
+    }
+
+    static string Ago(DateTime t)
+    {
+        double m = (DateTime.Now - t).TotalMinutes;
+        if (m < 1) return "agora";
+        if (m < 60) return "h\u00e1 " + (int)m + " min";
+        if (m < 60 * 24) return "h\u00e1 " + (int)(m / 60) + " h";
+        return "h\u00e1 " + (int)(m / 60 / 24) + " d";
+    }
+
+    // Texto pequeno do cartao
+    static string StatusOf(Reading r, bool ok, bool low, bool isHs)
+    {
+        if (ok) return r.Charging ? "Carregando" : low ? "Bateria fraca" : "Conectado";
+        return (isHs ? "Desligado" : "Sem sinal") + (r.When == DateTime.MinValue ? "" : " \u00b7 lido " + Ago(r.When));
+    }
+
+    void Apply(List<Reading> rs, List<string> ok)
     {
         if (quit) return;
-        present.Clear();
-        foreach (Reading r in rs) { last[r.Key] = r; present.Add(r.Key); }
+        present = ok;
+        busy = false; scanned = DateTime.Now;
+        foreach (Reading r in rs)
+        {
+            Reading old;
+            if (r.Pct <= 0 && last.TryGetValue(r.Key, out old)) r.Pct = old.Pct; // so disse que esta carregando: vale a ultima %
+            r.When = scanned;
+            last[r.Key] = r;
+        }
         Render();
     }
 
@@ -944,18 +1226,51 @@ class TrayApp : ApplicationContext
         if (quit) return;
         if (headset.Pct > 0)
         {
-            Reading r = new Reading();
-            r.Key = HS; r.Pct = headset.Pct;
-            last[HS] = r;
+            last[HS] = new Reading(HS, headset.Pct, headset.Charging, Kind.Headset);
+            last[HS].When = headset.LastRead;
         }
         Render();
     }
 
     void Render()
     {
+        shown.Clear();
+        RenderItems();
+        foreach (string key in new List<string>(icons.Keys)) if (!shown.Contains(key)) RemoveIcon(key);
+        UpdatePanel();
+        WarnLow();
+    }
+
+    static string PctText(Reading r) { return r.Pct > 0 ? r.Pct + "%" : "--"; }
+
+    bool HasSignal(string key) { return key == HS ? headset.Connected : present.Contains(key); }
+
+    // Avisa uma vez quando a bateria fica fraca; so volta a avisar depois de carregar.
+    void WarnLow()
+    {
+        string first = null;
+        StringBuilder sb = new StringBuilder();
+        foreach (KeyValuePair<string, Reading> kv in last)
+        {
+            Reading r = kv.Value;
+            if (!HasSignal(kv.Key) || r.Pct <= 0) continue;
+            if (r.Charging || r.Pct >= LOW + 5) warned.Remove(kv.Key);
+            else if (r.Pct <= LOW && !warned.Contains(kv.Key))
+            {
+                warned.Add(kv.Key);
+                if (first == null) first = kv.Key;
+                sb.AppendLine(kv.Key + ": " + r.Pct + "%");
+            }
+        }
+        if (first == null) return;
+        icons[widgetMode ? "app" : first].ShowBalloonTip(10000, "Bateria fraca", sb.ToString().TrimEnd(), ToolTipIcon.Warning);
+    }
+
+    void RenderItems()
+    {
         bool hsWait = headset.Present && !last.ContainsKey(HS);
         bool empty = last.Count == 0 && !hsWait;
-        List<WidgetItem> items = new List<WidgetItem>();
+        List<WidgetItem> items = view = new List<WidgetItem>();
         Color blue = Color.FromArgb(80, 150, 255);
         Color gray = Color.FromArgb(140, 140, 140);
         Color red = Color.FromArgb(240, 70, 70);
@@ -967,11 +1282,11 @@ class TrayApp : ApplicationContext
             else Show(NONE, "--", gray, "Nenhum dispositivo com bateria encontrado");
             return;
         }
-        RemoveIcon(NONE);
 
         if (hsWait)
         {
-            WidgetItem w = new WidgetItem(); w.Kind = 1; w.Pct = 0; w.Active = false;
+            WidgetItem w = new WidgetItem(); w.Kind = Kind.Headset; w.Pct = 0; w.Active = false;
+            w.Name = HS; w.Status = "Ligue o fone para ler";
             items.Add(w);
             if (!widgetMode) Show(HS, "--", gray, "HyperX Cloud III: aguardando leitura (ligue o fone)");
         }
@@ -979,32 +1294,27 @@ class TrayApp : ApplicationContext
         {
             Reading r = kv.Value;
             bool isHs = kv.Key == HS;
-            bool ok = isHs ? headset.Connected : present.Contains(kv.Key);
-            bool low = ok && r.Pct <= 15;
+            bool ok = HasSignal(kv.Key);
+            bool low = ok && r.Pct > 0 && r.Pct <= LOW;
             Color c = !ok ? gray : low ? red : blue;
-            string tip = kv.Key + ": " + r.Pct + "%" + (r.Charging ? " (carregando)" : "") +
-                (ok ? "" : (isHs ? " (desligado, ultima leitura)" : " (sem sinal)"));
+            string tip = kv.Key + ": " + PctText(r) + (r.Charging ? " (carregando)" : "") +
+                (ok ? "" : (isHs ? " (desligado, \u00faltima leitura)" : " (sem sinal)"));
             WidgetItem w = new WidgetItem();
-            w.Kind = isHs ? 1 : 0; w.Pct = r.Pct; w.Active = ok; w.Low = low;
+            w.Kind = r.Kind; w.Pct = r.Pct; w.Active = ok; w.Low = low; w.Charging = ok && r.Charging;
+            w.Name = kv.Key; w.Status = StatusOf(r, ok, low, isHs);
             items.Add(w);
-            if (!widgetMode) Show(kv.Key, r.Pct.ToString(), c, tip);
+            if (!widgetMode) Show(kv.Key, r.Pct > 0 ? r.Pct.ToString() : "--", c, tip);
         }
 
+        items.Sort(delegate(WidgetItem x, WidgetItem y) { return x.Kind.CompareTo(y.Kind); });
         if (widgetMode)
         {
-            List<string> keys = new List<string>(icons.Keys);
-            foreach (string key in keys) if (key != "app") RemoveIcon(key);
-            items.Sort(delegate(WidgetItem x, WidgetItem y) { return x.Kind.CompareTo(y.Kind); });
             StringBuilder sb = new StringBuilder("Bateria");
-            foreach (KeyValuePair<string, Reading> kv in last) sb.Append("  |  " + kv.Key + " " + kv.Value.Pct + "%");
+            foreach (KeyValuePair<string, Reading> kv in last) sb.Append("  |  " + kv.Key + " " + PctText(kv.Value));
             Show("app", "", blue, sb.ToString());
             widget.SetItems(items);
         }
-        else
-        {
-            RemoveIcon("app");
-            widget.Suppress();
-        }
+        else widget.Suppress();
     }
 
     void RemoveIcon(string key)
@@ -1015,6 +1325,7 @@ class TrayApp : ApplicationContext
 
     void Show(string key, string text, Color c, string tip)
     {
+        shown.Add(key);
         NotifyIcon n;
         if (!icons.TryGetValue(key, out n))
         {
@@ -1022,18 +1333,13 @@ class TrayApp : ApplicationContext
             n.ContextMenuStrip = menu;
             n.MouseClick += delegate(object sender, MouseEventArgs e)
             {
-                if (e.Button != MouseButtons.Left) return;
-                StringBuilder sb = new StringBuilder();
-                foreach (KeyValuePair<string, Reading> kv in last)
-                    sb.AppendLine(kv.Key + ": " + kv.Value.Pct + "%" + (kv.Value.Charging ? " (carregando)" : ""));
-                if (sb.Length == 0) sb.Append("Nenhum dispositivo encontrado");
-                ((NotifyIcon)sender).ShowBalloonTip(5000, "Bateria", sb.ToString().TrimEnd(), ToolTipIcon.None);
+                if (e.Button == MouseButtons.Left) TogglePanel(new Rectangle(Cursor.Position, Size.Empty));
             };
             n.Visible = true;
             icons[key] = n;
         }
         Icon old = n.Icon;
-        n.Icon = key == "app" ? MakeBatteryIcon(c) : MakeIcon(text, c, key.StartsWith("HyperX") ? 1 : 0);
+        n.Icon = key == "app" ? MakeBatteryIcon(c) : MakeIcon(text, c);
         if (tip.Length > 63) tip = tip.Substring(0, 63);
         n.Text = tip;
         if (old != null) old.Dispose();
@@ -1077,9 +1383,8 @@ class TrayApp : ApplicationContext
         }
     }
 
-    // kind 0 = mouse (numero na cor do tema), 1 = fone (numero azul).
     // O numero ocupa o icone todo; uma barra fina embaixo mostra o nivel na cor do estado.
-    static Icon MakeIcon(string text, Color accent, int kind)
+    static Icon MakeIcon(string text, Color accent)
     {
         int s = SystemInformation.SmallIconSize.Width;
         if (s < 16) s = 16;
@@ -1122,48 +1427,11 @@ class TrayApp : ApplicationContext
 
 static class Program
 {
-    static string InstallDir()
-    {
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BateriaTray");
-    }
-
-    static void KillOthers()
-    {
-        int me = Process.GetCurrentProcess().Id;
-        foreach (Process p in Process.GetProcessesByName("BateriaTray"))
-        {
-            if (p.Id == me) continue;
-            try { p.Kill(); p.WaitForExit(3000); } catch { }
-        }
-    }
-
     [STAThread]
     static void Main(string[] args)
     {
         try { Native.SetProcessDPIAware(); } catch { }
         string a = args.Length > 0 ? args[0].ToLowerInvariant() : "";
-        string runKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-
-        if (a == "--instalar")
-        {
-            KillOthers();
-            Directory.CreateDirectory(InstallDir());
-            string dst = Path.Combine(InstallDir(), "BateriaTray.exe");
-            if (!string.Equals(Path.GetFullPath(Application.ExecutablePath), Path.GetFullPath(dst), StringComparison.OrdinalIgnoreCase))
-                File.Copy(Application.ExecutablePath, dst, true);
-            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(runKey, true))
-                k.SetValue("BateriaTray", "\"" + dst + "\"");
-            Process.Start(dst);
-            return;
-        }
-        if (a == "--desinstalar")
-        {
-            KillOthers();
-            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(runKey, true))
-                k.DeleteValue("BateriaTray", false);
-            try { Directory.Delete(InstallDir(), true); } catch { }
-            return;
-        }
         if (a == "--diag")
         {
             Application.EnableVisualStyles();
@@ -1173,7 +1441,7 @@ static class Program
 
         bool created;
         Mutex m = new Mutex(true, "Global\\BateriaTrayExe", out created);
-        if (!created) return;
+        if (!created) { Widget.AskToShow(); return; }
         Application.EnableVisualStyles();
         Application.Run(new TrayApp());
         GC.KeepAlive(m);
